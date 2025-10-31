@@ -1,0 +1,34 @@
+[package]
+name = "reaction_core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform reactive state core (MobX-like) in Rust"
+
+[lib]
+name = "reaction_core"
+path = "src/lib.rs"
+
+[[example]]
+name = "counter"
+path = "../../examples/counter.rs"
+
+[[example]]
+name = "batch_demo"
+path = "../../examples/batch_demo.rs"
+
+[[example]]
+name = "computed_explicit"
+path = "../../examples/computed_explicit.rs"
+
+[features]
+default = []
+
+[dependencies]
+petgraph = "0.8.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.0"

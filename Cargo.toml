@@ -1,0 +1,5 @@
+[workspace]
+members = [
+    "crates/reaction_core",
+]
+resolver = "3"

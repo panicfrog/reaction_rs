@@ -1,0 +1,34 @@
+# Clippy configuration for reaction_core
+
+# Cognitive complexity threshold
+cognitive-complexity-threshold = 15
+
+# Function size limits
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 100
+
+# Allow certain pedantic lints for better code quality
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+allow-panic-in-tests = true
+
+# Disallow certain unsafe practices
+disallowed-names = ["foo", "bar", "baz"]
+
+# Enforce documentation
+missing-docs-in-crate-items = true
+
+# Single-character naming rules
+single-char-binding-names-threshold = 4
+
+# Trivial copy size threshold
+trivial-copy-size-limit = 256
+
+# Type complexity threshold
+type-complexity-threshold = 250
+
+# Upper case acronyms
+upper-case-acronyms-aggressive = true
+
+# Enforce literal representation
+literal-representation = "Hexadecimal"

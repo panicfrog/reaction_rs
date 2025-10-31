@@ -1,0 +1,42 @@
+/target
+**/*.rs.bk
+Cargo.lock
+.DS_Store
+
+# Node / wasm build artifacts (future packages)
+node_modules/
+/dist/
+/pkg/
+
+# Additional Rust patterns
+*.rlib
+*.prof*
+*.rmeta
+*.pdb
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Log files
+*.log
+
+# Environment files
+.env*
+.env.local
+
+# Coverage reports
+coverage/
+*.lcov
+
+# Benchmark results
+benches/target/
+criterion/
+
+# ai editor files
+.claude/
+.cursor/
+.specify/
