@@ -17,9 +17,10 @@ path = "../../examples/counter.rs"
 name = "batch_demo"
 path = "../../examples/batch_demo.rs"
 
+
 [[example]]
-name = "computed_explicit"
-path = "../../examples/computed_explicit.rs"
+name = "single_thread_reaction"
+path = "../../examples/single_thread_reaction.rs"
 
 [features]
 default = []

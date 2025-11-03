@@ -75,16 +75,14 @@ pub struct Graph<S: ?Sized + Scheduler + 'static> {
     // 跟踪状态
     tracking: Option<ReactionId>,
     tracking_computed: Option<ComputedId>,
-    pub(crate) reactions: HashMap<ReactionId, (Box<dyn FnMut(&mut Graph<S>)>, Box<dyn FnMut()>)>,
-    pub(crate) computed_fns: HashMap<ComputedId, Box<dyn FnMut(&mut Graph<S>)>>,
+    // 回调函数ID映射 - 使用函数ID而不是闭包来保证线程安全
+    pub(crate) reactions: HashMap<ReactionId, (u64, u64)>, // (track_fn_id, effect_fn_id)
+    pub(crate) computed_fns: HashMap<ComputedId, u64>, // compute_fn_id
 
     // compute_start/compute_end 模式
     next_compute_id: u64,
     current_compute_id: Option<u64>,
     compute_dependencies: HashMap<u64, Vec<ObservableId>>,
-
-    // 计算回调机制
-    compute_callback: Option<Box<dyn FnMut(ComputedId) -> Box<dyn std::any::Any>>>,
 
     batch_depth: u32,
 }
@@ -107,7 +105,6 @@ impl<S: Scheduler + 'static> Graph<S> {
             next_compute_id: 1,
             current_compute_id: None,
             compute_dependencies: HashMap::new(),
-            compute_callback: None,
             batch_depth: 0,
         }
     }
@@ -258,36 +255,7 @@ impl<S: Scheduler + 'static> Graph<S> {
         }
     }
 
-    // 计算回调机制
-    pub fn set_compute_callback<F>(&mut self, callback: F)
-    where
-        F: FnMut(ComputedId) -> Box<dyn std::any::Any> + 'static,
-    {
-        self.compute_callback = Some(Box::new(callback));
-    }
-
-    pub fn request_computed_compute<T>(&mut self, computed_id: ComputedId) -> Result<T, CycleError>
-    where
-        T: 'static,
-    {
-        if let Some(ref mut callback) = self.compute_callback {
-            let result = callback(computed_id);
-
-            // 尝试将结果转换为类型 T
-            result.downcast::<T>()
-                .map(|boxed| *boxed)
-                .map_err(|_| CycleError::ComputedReactionCycle {
-                    from: computed_id,
-                    to: ReactionId(0)
-                })
-        } else {
-            Err(CycleError::ComputedReactionCycle {
-                from: computed_id,
-                to: ReactionId(0)
-            })
-        }
-    }
-
+  
     pub fn record_edge(&mut self, obs: ObservableId) -> Result<(), CycleError> {
         // 支持 Reaction -> Observable
         if let Some(rx) = self.tracking {
@@ -420,10 +388,7 @@ impl<S: Scheduler + 'static> Graph<S> {
         }
     }
 
-    pub fn create_computed<F>(&mut self, compute_fn: F) -> ComputedId
-    where
-        F: FnMut(&mut Graph<S>) + 'static,
-    {
+    pub fn create_computed(&mut self) -> ComputedId {
         let id = ComputedId(self.next_id);
         self.next_id += 1;
 
@@ -434,74 +399,90 @@ impl<S: Scheduler + 'static> Graph<S> {
         });
         self.computed_nodes.insert(id, node_idx);
 
-        // 存储计算函数
-        self.computed_fns.insert(id, Box::new(compute_fn));
-
-        // 立即跟踪依赖关系
-        self.retrack_computed(id);
-
         id
     }
 
-    pub fn retrack_computed(&mut self, id: ComputedId) {
-        if let Some(mut compute_fn) = self.computed_fns.remove(&id) {
-            self.track_computed_start(id);
-            (compute_fn)(self);
-            self.track_computed_end();
-            self.computed_fns.insert(id, compute_fn);
-        }
-    }
-
-    pub fn compute_value<T, F>(&mut self, cx: ComputedId, compute_fn: F) -> Result<T, CycleError>
-    where
-        F: FnOnce(&mut Graph<S>) -> T,
-    {
-        // 开始跟踪依赖
-        self.track_computed_start(cx);
-
-        // 执行计算函数
-        let result = compute_fn(self);
-
-        // 结束跟踪
-        self.track_computed_end();
-
-        Ok(result)
-    }
-
-    pub fn create_reaction<FT, FE>(&mut self, track: FT, effect: FE) -> ReactionId
-    where
-        FT: FnMut(&mut Graph<S>) + 'static,
-        FE: FnMut() + 'static,
-    {
-        let id = ReactionId(self.next_id);
+    /// Create a computed with an associated function ID
+    pub fn create_computed_with_function(&mut self, function_id: u64) -> ComputedId {
+        let id = ComputedId(self.next_id);
         self.next_id += 1;
 
         // 确保 petgraph 中存在节点
-        self.ensure_reaction_node(id);
+        let node_idx = self.inner_graph.add_node(NodeData {
+            node_type: NodeType::Computed,
+            id: id.0,
+        });
+        self.computed_nodes.insert(id, node_idx);
+        self.computed_fns.insert(id, function_id);
 
-        self.reactions
-            .insert(id, (Box::new(track), Box::new(effect)));
-        self.retrack(id);
         id
     }
 
-    pub fn retrack(&mut self, id: ReactionId) {
-        if let Some((mut track, effect)) = self.reactions.remove(&id) {
-            self.track_start(id);
-            (track)(self);
-            self.track_end();
-            self.reactions.insert(id, (track, effect));
+    /// Create a reaction with associated function IDs
+    pub fn create_reaction_with_functions(&mut self, track_function_id: u64, effect_function_id: u64) -> ReactionId {
+        let id = ReactionId(self.next_id);
+        self.next_id += 1;
+        self.ensure_reaction_node(id);
+        self.reactions.insert(id, (track_function_id, effect_function_id));
+
+        // Add the reaction to the queue so it gets executed on flush
+        self.enqueue(id);
+
+        id
+    }
+
+    /// Request computed computation with callback execution
+    pub fn request_computed_compute(&mut self, computed_id: ComputedId) -> Result<Box<dyn std::any::Any + Send + Sync>, CycleError> {
+        // This method is called from the reaction thread, so we can execute callbacks directly
+        if let Some(function_id) = self.computed_fns.get(&computed_id) {
+            let registry = crate::scheduler::CallbackRegistry::get_global();
+            let registry = registry.read().unwrap();
+            if let Some(result) = registry.execute_computed_function(*function_id) {
+                Ok(result)
+            } else {
+                Err(CycleError::ComputedReactionCycle {
+                    from: computed_id,
+                    to: ReactionId(0),
+                })
+            }
+        } else {
+            Err(CycleError::ComputedReactionCycle {
+                from: computed_id,
+                to: ReactionId(0),
+            })
         }
     }
 
-    pub fn run_effect(&mut self, id: ReactionId) {
-        if let Some((track, mut effect)) = self.reactions.remove(&id) {
-            (effect)();
-            self.reactions.insert(id, (track, effect));
-        }
+    /// Create a reaction ID (simplified version)
+    pub fn create_reaction(&mut self) -> ReactionId {
+        let id = ReactionId(self.next_id);
+        self.next_id += 1;
+        self.ensure_reaction_node(id);
+        id
     }
 
     pub fn flush(&mut self) {
+        // 简化版本，不带回调
+        let mut execution_order = Vec::new();
+
+        let pending_reactions: HashSet<ReactionId> = self.queue.iter().copied().collect();
+
+        for rx in self.queue.drain(..) {
+            if pending_reactions.contains(&rx) {
+                execution_order.push(rx);
+            }
+        }
+        self.queued.clear();
+
+        // 这里只处理ID，不执行回调
+        for _id in execution_order {
+            // 回调执行需要在带回调的版本中处理
+        }
+    }
+
+    
+    /// Flush with callback execution
+    pub fn flush_with_callbacks(&mut self, callback_registry: &std::sync::Arc<std::sync::RwLock<crate::scheduler::CallbackRegistry>>) {
         // 按拓扑顺序获取 reactions 以确保正确执行
         let mut execution_order = Vec::new();
 
@@ -517,9 +498,16 @@ impl<S: Scheduler + 'static> Graph<S> {
         self.queued.clear();
 
         // 执行 reactions
-        for id in execution_order {
-            self.retrack(id);
-            self.run_effect(id);
+        for reaction_id in execution_order {
+            if let Some((track_fn_id, effect_fn_id)) = self.reactions.get(&reaction_id) {
+                let registry = callback_registry.read().unwrap();
+
+                // 执行 track 函数（用于建立依赖关系）
+                registry.execute_reaction_track_function(*track_fn_id);
+
+                // 执行 effect 函数（副作用）
+                registry.execute_reaction_effect_function(*effect_fn_id);
+            }
         }
     }
 
@@ -585,5 +573,113 @@ impl<S: Scheduler + 'static> Graph<S> {
             }
         }
         false
+    }
+}
+
+/// Thread-safe Graph that uses the global reaction scheduler
+pub struct ThreadSafeGraph {
+    _private: (), // Private marker - users cannot create instances directly
+}
+
+impl ThreadSafeGraph {
+    /// Create a new ThreadSafeGraph using the global scheduler
+    pub fn new() -> Self {
+        // The actual Graph lives on the reaction thread
+        Self { _private: () }
+    }
+
+    /// Allocate a new Observable ID
+    pub fn alloc_observable_id(&self) -> ObservableId {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::AllocObservableId { response: tx });
+        rx.recv().expect("Failed to receive ObservableId from reaction thread")
+    }
+
+    /// Allocate a new Computed ID
+    pub fn alloc_computed_id(&self) -> ComputedId {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::AllocComputedId { response: tx });
+        rx.recv().expect("Failed to receive ComputedId from reaction thread")
+    }
+
+    /// Request computed computation with custom callback
+    pub fn request_computed_compute<T: 'static + Send + Sync>(&self, computed_id: ComputedId) -> Result<T, CycleError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::GetComputedValue {
+                id: computed_id,
+                response: tx,
+            });
+
+        match rx.recv().expect("Failed to receive computation result") {
+            Ok(result) => {
+                result.downcast::<T>()
+                    .map(|boxed| *boxed)
+                    .map_err(|_| CycleError::ComputedReactionCycle {
+                        from: computed_id,
+                        to: ReactionId(0)
+                    })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create a computed with a custom compute function
+    pub fn create_computed_with_function<F, T>(&self, compute_fn: F) -> ComputedId
+    where
+        F: Fn() -> T + Send + Sync + 'static,
+        T: std::any::Any + Send + Sync + 'static,
+    {
+        let function_id = {
+            let mut registry = crate::scheduler::CallbackRegistry::get_global().write().unwrap();
+            registry.register_computed_function(compute_fn)
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::CreateComputed {
+                function_id,
+                response: tx,
+            });
+
+        rx.recv().expect("Failed to receive ComputedId from reaction thread")
+    }
+
+    /// Create a reaction with custom track and effect functions
+    pub fn create_reaction_with_functions<FT, FE>(&self, track_fn: FT, effect_fn: FE) -> ReactionId
+    where
+        FT: Fn() + Send + Sync + 'static,
+        FE: Fn() + Send + Sync + 'static,
+    {
+        let (track_fn_id, effect_fn_id) = {
+            let mut registry = crate::scheduler::CallbackRegistry::get_global().write().unwrap();
+            let track_id = registry.register_reaction_track_function(track_fn);
+            let effect_id = registry.register_reaction_effect_function(effect_fn);
+            (track_id, effect_id)
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::CreateReaction {
+                track_function_id: track_fn_id,
+                effect_function_id: effect_fn_id,
+                response: tx,
+            });
+
+        rx.recv().expect("Failed to receive ReactionId from reaction thread")
+    }
+
+    /// Invalidate an Observable
+    pub fn invalidate_observable(&self, obs: ObservableId) {
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::InvalidateObservable { id: obs });
+    }
+
+    /// Flush pending reactions
+    pub fn flush(&self) {
+        crate::scheduler::get_global_scheduler()
+            .send_message(crate::scheduler::Message::Flush);
     }
 }

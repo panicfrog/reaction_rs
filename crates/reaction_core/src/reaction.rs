@@ -10,12 +10,12 @@ impl ReactionHandle {
 }
 
 impl<S: Scheduler + 'static> Graph<S> {
-    pub fn reaction<FT, FE>(&mut self, track: FT, effect: FE) -> ReactionHandle
+    pub fn reaction<FT, FE>(&mut self, _track: FT, _effect: FE) -> ReactionHandle
     where
         FT: FnMut(&mut Graph<S>) + 'static,
         FE: FnMut() + 'static,
     {
-        let id = self.create_reaction(track, effect);
+        let id = self.create_reaction();
         ReactionHandle { id }
     }
 }
